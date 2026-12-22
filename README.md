@@ -9,14 +9,15 @@
 - `POST /v1/chat/completions`：Chat Completions 兼容入口
 - `POST /v1/responses`：Responses API 兼容入口
 - `GET /v1/models`：返回网关公开的模型别名
+- 协议适配器：OpenAI Chat Completions / OpenAI Responses / Anthropic Messages 三套协议统一封装
 - 多供应商、模型别名、优先级路由与加权轮询
-- 首选供应商失败后自动重试和 fallback；带轻量熔断器
-- SSE 逐块透明转发；客户端断开时取消上游连接
+- 首选供应商失败后自动重试（每路由最多 3 次）和 fallback；带轻量熔断器
+- SSE 逐块转发；Anthropic 上游的 SSE 事件会翻译成 OpenAI 风格 chunk
 - `response_format.json_schema` / `text.format` 透传及本地 JSON Schema 二次校验
 - 非流式结构化输出校验失败后自动把错误反馈给模型修复
 - Jinja2 Sandbox Prompt 模板、版本、激活版本和变量渲染
 - SQLite 记录 Token、Cost、Latency、TTFT、重试、fallback 和错误
-- OpenAI 风格错误对象、Bearer API Key 和进程内令牌桶限流
+- OpenAI 风格错误对象、Bearer API Key 和按模型独立令牌桶限流
 - Docker、健康检查、OpenAPI 文档和自动化测试
 
 ## 架构
@@ -26,20 +27,22 @@ Client / Agent
       │ OpenAI SDK / HTTP / SSE
       ▼
 FastAPI Compatible Layer
-      │ 认证 · 限流 · Pydantic 入参校验
+      │ 认证 · 按模型限流 · Pydantic 入参校验
       ▼
 Prompt Renderer ──► Model Router ──► Retry / Circuit Breaker
                          │
-              ┌──────────┼──────────┐
-              ▼          ▼          ▼
-           OpenAI    DeepSeek    Local / Other
-              │          │          │
-              └──────────┼──────────┘
                          ▼
+                  Protocol Adapter
+       ┌─────────────┬──────────────┬──────────────┐
+       ▼             ▼              ▼
+ OpenAI Chat   OpenAI Responses  Anthropic Messages
+       │             │              │
+       └─────────────┴──────────────┘
+                     ▼
         Structured Output Validator
-                         │
-                         ├── JSON / SSE response
-                         └── SQLite usage ledger
+                     │
+                     ├── JSON / SSE response
+                     └── SQLite usage ledger
 ```
 
 ## 快速开始
@@ -104,7 +107,7 @@ for chunk in stream:
         print(chunk.choices[0].delta.content, end="", flush=True)
 ```
 
-网关原样转发上游 SSE。若首个数据块到达前失败，可以安全重试或切换供应商；一旦已有内容发送，网关不会从另一模型续写，以免产生重复或语义错乱，而是发送一个 SSE 错误事件并结束。客户端断开后，网关会关闭上游响应，避免继续消耗 Token。
+OpenAI 协议族的上游 SSE 原样转发；Anthropic 上游的事件由适配器翻译后再下发。若首个数据块到达前失败，可以安全重试或切换供应商；一旦已有内容发送，网关不会从另一模型续写，以免产生重复或语义错乱，而是发送一个 SSE 错误事件并结束。客户端断开后，网关会关闭上游响应，避免继续消耗 Token。
 
 如业务确实需要在断线后找回已生成的长文本，可在配置中开启 `stream_checkpoint.enabled`。网关会按时间间隔批量保存已解析的文本增量，客户端可用响应头中的 `X-Request-ID` 查询：
 
@@ -124,7 +127,27 @@ curl http://localhost:8000/v1/responses \
   -d '{"model":"smart","input":"用三点解释模型路由"}'
 ```
 
-路由目标必须在 `gateway.yaml` 中声明 `api: responses` 或 `api: both`。网关按协议透明代理，不会把不支持 Responses API 的 Chat Completions 供应商强行伪装成 Responses API。
+路由目标声明 `api: responses` 时走 OpenAI Responses 协议适配器；`api: both` 表示上游同时支持 Chat 与 Responses。
+
+### Anthropic Messages 协议
+
+```bash
+curl http://localhost:8000/v1/chat/completions \
+  -H 'Authorization: Bearer replace-with-a-long-random-secret' \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"deepseek-flash","messages":[{"role":"user","content":"你好"}]}'
+```
+
+当路由目标声明 `api: anthropic` 时，网关选择 `AnthropicMessagesAdapter`，自动完成：
+
+- 请求体：`system`/`developer` 消息提升为顶层 `system`，`max_tokens` 必填兜底，结构化 Schema 写入 system 提示
+- 鉴权：`x-api-key` + `anthropic-version`（需在 provider 配置里填 Anthropic 协议密钥）
+- 响应体：`content[].text` 转成 `choices[0].message.content` 或 `output_text`
+- 流式：`message_start` / `content_block_delta` / `message_delta` 事件翻译成 OpenAI chunk 或 Responses 事件
+- 用量：`input_tokens` / `output_tokens` / `cache_read_input_tokens` 写进统一账本
+
+转换范围限于文本消息：图片、工具调用等 content block 暂不翻译，`tool`/`function` 消息会降级成 user 文本。
+
 
 ## Structured Output
 
@@ -212,7 +235,24 @@ models:
         api: chat
 ```
 
-客户端请求 `coding`，网关把它改写成相应的真实模型 ID。`priority` 按配置顺序尝试；`weighted_round_robin` 用 `weight` 分配首选路由，并保留其他路由作为 fallback。重试只覆盖网络错误、超时和配置中的状态码；普通 4xx 不重试。
+客户端请求 `coding`，网关把它改写成相应的真实模型 ID。`priority` 按配置顺序尝试；`weighted_round_robin` 用 `weight` 分配首选路由，并保留其他路由作为 fallback。重试只覆盖网络错误、超时和配置中的状态码；普通 4xx 不重试，指数退避为 `base_delay * 2^attempt`（带抖动与上限），默认每个路由最多 3 次。
+
+`api` 字段表示上游协议，决定使用哪个适配器：`chat`、`responses`、`anthropic` 或 `both`（OpenAI 协议族同时支持两个入口）。
+
+限流按模型别名独立计数：
+
+```yaml
+rate_limit:
+  enabled: true
+  requests_per_minute: 60   # 未单独配置的模型使用该默认值
+  burst: 10
+  per_model:
+    coding:
+      requests_per_minute: 20
+      burst: 5
+```
+
+超限返回 `429 rate_limit_exceeded`，并带上令牌桶算出的 `Retry-After`。
 
 当前熔断器和限流器是单进程内存实现。部署多个副本时，应把状态替换为 Redis 等共享存储；接口边界已独立在 `app/services/router.py` 和 `app/core/rate_limit.py`。
 
@@ -263,10 +303,11 @@ curl 'http://localhost:8000/admin/usage?limit=20' \
 ```text
 app/
 ├── api/routes.py          # 兼容 API、Prompt 与管理接口
-├── core/                  # 错误、鉴权、限流
+├── core/                  # 错误、鉴权、按模型限流
 ├── services/
+│   ├── adapters.py        # OpenAI Chat / Responses / Anthropic 协议适配器
 │   ├── gateway.py         # 调用编排、流式、重试、结构化纠错
-│   ├── upstream.py        # OpenAI-compatible 上游 HTTP 客户端
+│   ├── upstream.py        # 上游 HTTP 客户端（路径与鉴权来自适配器）
 │   ├── router.py          # 路由、加权、fallback、熔断
 │   ├── prompts.py         # Prompt 版本和安全渲染
 │   ├── structured.py      # JSON 提取与 Schema 校验
@@ -284,7 +325,7 @@ uv run ruff check .
 docker build -t unified-llm-gateway .
 ```
 
-测试使用内存 Mock Transport 模拟上游，不消耗真实模型额度，覆盖路由回退、重试、结构化纠错、Prompt 注入、SSE、Responses API、鉴权和用量记录。
+测试使用内存 Mock Transport 模拟上游，不消耗真实模型额度，覆盖路由回退、重试、结构化纠错、Prompt 注入、SSE、Responses API、Anthropic 协议翻译、按模型限流、鉴权和用量记录。
 
 ## 生产化建议
 

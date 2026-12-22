@@ -8,6 +8,7 @@ import httpx
 
 from app.config import GatewayConfig, ProviderConfig
 from app.core.errors import UpstreamError
+from app.services.adapters import AdapterContext, ProviderAdapter
 
 
 @dataclass
@@ -17,6 +18,8 @@ class OpenStream:
 
 
 class UpstreamClient:
+    """只负责 HTTP 传输，鉴权、路径与请求体差异由协议适配器提供。"""
+
     def __init__(self, config: GatewayConfig, client: httpx.AsyncClient | None = None) -> None:
         self.config = config
         self.client = client or httpx.AsyncClient()
@@ -26,17 +29,8 @@ class UpstreamClient:
         if self._owns_client:
             await self.client.aclose()
 
-    def _headers(self, provider: ProviderConfig, request_id: str) -> dict[str, str]:
-        headers = {
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "X-Request-ID": request_id,
-            **provider.extra_headers,
-        }
-        api_key = provider.api_key.get_secret_value()
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-        return headers
+    def _url(self, provider: ProviderConfig, adapter: ProviderAdapter, ctx: AdapterContext) -> str:
+        return f"{provider.base_url}{adapter.endpoint(ctx)}"
 
     def _timeout(self, provider: ProviderConfig) -> httpx.Timeout:
         return httpx.Timeout(
@@ -46,17 +40,17 @@ class UpstreamClient:
 
     async def request_json(
         self,
+        adapter: ProviderAdapter,
+        ctx: AdapterContext,
         provider_name: str,
-        path: str,
         body: dict[str, Any],
-        request_id: str,
     ) -> dict[str, Any]:
         provider = self.config.providers[provider_name]
-        url = f"{provider.base_url}{path}"
+        headers = {**adapter.headers(provider, ctx), "Accept": "application/json"}
         try:
             response = await self.client.post(
-                url,
-                headers=self._headers(provider, request_id),
+                self._url(provider, adapter, ctx),
+                headers=headers,
                 json=body,
                 timeout=self._timeout(provider),
             )
@@ -71,17 +65,16 @@ class UpstreamClient:
 
     async def open_stream(
         self,
+        adapter: ProviderAdapter,
+        ctx: AdapterContext,
         provider_name: str,
-        path: str,
         body: dict[str, Any],
-        request_id: str,
     ) -> OpenStream:
         provider = self.config.providers[provider_name]
-        url = f"{provider.base_url}{path}"
         request = self.client.build_request(
             "POST",
-            url,
-            headers={**self._headers(provider, request_id), "Accept": "text/event-stream"},
+            self._url(provider, adapter, ctx),
+            headers={**adapter.headers(provider, ctx), "Accept": adapter.stream_accept()},
             json=body,
             timeout=self._timeout(provider),
         )

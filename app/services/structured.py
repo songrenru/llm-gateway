@@ -11,38 +11,10 @@ from app.core.errors import StructuredOutputError
 _FENCE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
 
 
-def schema_from_request(api: str, body: dict[str, Any]) -> dict[str, Any] | None:
-    if api == "chat":
-        response_format = body.get("response_format") or {}
-        if response_format.get("type") != "json_schema":
-            return None
-        return (response_format.get("json_schema") or {}).get("schema")
-    text_format = (body.get("text") or {}).get("format") or {}
-    if text_format.get("type") != "json_schema":
-        return None
-    return text_format.get("schema")
+def validate_response(adapter: Any, payload: dict[str, Any], schema: dict[str, Any]) -> Any:
+    """用上游适配器取出正文，再在网关侧做一次 JSON Schema 校验。"""
 
-
-def content_from_response(api: str, payload: dict[str, Any]) -> str:
-    try:
-        if api == "chat":
-            content = payload["choices"][0]["message"]["content"]
-            if isinstance(content, str):
-                return content
-        else:
-            if isinstance(payload.get("output_text"), str):
-                return payload["output_text"]
-            for output in payload.get("output", []):
-                for item in output.get("content", []):
-                    if item.get("type") in {"output_text", "text"} and isinstance(item.get("text"), str):
-                        return item["text"]
-    except (KeyError, IndexError, TypeError):
-        pass
-    raise StructuredOutputError("Could not find textual model output to validate")
-
-
-def validate_response(api: str, payload: dict[str, Any], schema: dict[str, Any]) -> Any:
-    content = content_from_response(api, payload)
+    content = adapter.text_from_response(payload)
     fenced = _FENCE.match(content)
     if fenced:
         content = fenced.group(1)

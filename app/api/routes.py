@@ -21,16 +21,12 @@ from app.schemas import (
 router = APIRouter()
 
 
-async def limited_identity(request: Request, identity: Annotated[str, Depends(authenticate)]) -> str:
-    await request.app.state.rate_limiter.check(identity)
-    return identity
-
-
-Identity = Annotated[str, Depends(limited_identity)]
+Identity = Annotated[str, Depends(authenticate)]
 
 
 @router.post("/v1/chat/completions")
 async def chat_completions(payload: ChatCompletionRequest, request: Request, identity: Identity):
+    await request.app.state.rate_limiter.check(payload.model)
     body, prompt_meta = await request.app.state.gateway.prepare_body(
         "chat", payload.model_dump(exclude_none=True), payload.gateway_prompt
     )
@@ -53,6 +49,7 @@ async def chat_completions(payload: ChatCompletionRequest, request: Request, ide
 
 @router.post("/v1/responses")
 async def responses(payload: ResponsesRequest, request: Request, identity: Identity):
+    await request.app.state.rate_limiter.check(payload.model)
     body, prompt_meta = await request.app.state.gateway.prepare_body(
         "responses", payload.model_dump(exclude_none=True), payload.gateway_prompt
     )
@@ -75,6 +72,7 @@ async def responses(payload: ResponsesRequest, request: Request, identity: Ident
 
 @router.get("/v1/models", response_model=ModelList)
 async def models(request: Request, _: Identity) -> ModelList:
+    await request.app.state.rate_limiter.check()
     now = int(time.time())
     return ModelList(
         data=[ModelObject(id=name, created=now) for name in sorted(request.app.state.config.models)]
@@ -83,11 +81,13 @@ async def models(request: Request, _: Identity) -> ModelList:
 
 @router.post("/v1/prompts", response_model=PromptRecord, status_code=201)
 async def create_prompt(payload: PromptCreate, request: Request, _: Identity) -> PromptRecord:
+    await request.app.state.rate_limiter.check()
     return await request.app.state.prompts.create_version(payload)
 
 
 @router.get("/v1/prompts", response_model=list[PromptRecord])
 async def list_prompts(request: Request, _: Identity) -> list[PromptRecord]:
+    await request.app.state.rate_limiter.check()
     return await request.app.state.prompts.list()
 
 
@@ -95,6 +95,7 @@ async def list_prompts(request: Request, _: Identity) -> list[PromptRecord]:
 async def get_prompt(
     prompt_id: str, request: Request, _: Identity, version: int | None = None
 ) -> PromptRecord:
+    await request.app.state.rate_limiter.check()
     return await request.app.state.prompts.get(prompt_id, version)
 
 
@@ -102,17 +103,20 @@ async def get_prompt(
 async def render_prompt(
     prompt_id: str, payload: PromptRender, request: Request, _: Identity
 ) -> dict[str, Any]:
+    await request.app.state.rate_limiter.check()
     prompt, content = await request.app.state.prompts.render(prompt_id, payload.variables, payload.version)
     return {"id": prompt.id, "version": prompt.version, "role": prompt.role, "content": content}
 
 
 @router.get("/admin/usage")
 async def usage(request: Request, _: Identity, limit: int = Query(default=100, ge=1, le=1000)):
+    await request.app.state.rate_limiter.check()
     return {"data": await request.app.state.usage.recent(limit)}
 
 
 @router.get("/admin/routes")
 async def route_status(request: Request, _: Identity):
+    await request.app.state.rate_limiter.check()
     return {
         "models": {
             alias: model.model_dump(mode="json") for alias, model in request.app.state.config.models.items()
@@ -123,6 +127,7 @@ async def route_status(request: Request, _: Identity):
 
 @router.get("/v1/streams/{request_id}/checkpoint")
 async def stream_checkpoint(request_id: str, request: Request, _: Identity):
+    await request.app.state.rate_limiter.check()
     checkpoint = await request.app.state.usage.get_checkpoint(request_id)
     if checkpoint is None:
         raise GatewayError(

@@ -31,7 +31,7 @@ def _expand_env(value: object) -> object:
 
 
 class RetryConfig(BaseModel):
-    max_attempts_per_route: int = Field(default=2, ge=1, le=5)
+    max_attempts_per_route: int = Field(default=3, ge=1, le=5)
     base_delay_seconds: float = Field(default=0.25, ge=0, le=10)
     max_delay_seconds: float = Field(default=4, ge=0, le=60)
     retry_statuses: set[int] = {408, 409, 429, 500, 502, 503, 504}
@@ -42,10 +42,24 @@ class CircuitBreakerConfig(BaseModel):
     cooldown_seconds: float = Field(default=30, ge=0)
 
 
+class ModelRateLimit(BaseModel):
+    requests_per_minute: int = Field(ge=1)
+    burst: int = Field(ge=1)
+
+
 class RateLimitConfig(BaseModel):
     enabled: bool = True
     requests_per_minute: int = Field(default=60, ge=1)
     burst: int = Field(default=10, ge=1)
+    per_model: dict[str, ModelRateLimit] = Field(default_factory=dict)
+
+    def limit_for(self, model: str | None) -> tuple[int, int]:
+        """返回 (requests_per_minute, burst)；未配置的模型使用全局默认值。"""
+
+        override = self.per_model.get(model) if model is not None else None
+        if override is None:
+            return self.requests_per_minute, self.burst
+        return override.requests_per_minute, override.burst
 
 
 class StreamCheckpointConfig(BaseModel):
@@ -72,7 +86,8 @@ class RouteTarget(BaseModel):
     provider: str
     model: str
     weight: int = Field(default=1, ge=1)
-    api: Literal["chat", "responses", "both"] = "both"
+    # upstream 协议：chat/responses 为 OpenAI 协议族，anthropic 走 Messages 适配器。
+    api: Literal["chat", "responses", "anthropic", "both"] = "both"
 
 
 class ModelRouteConfig(BaseModel):

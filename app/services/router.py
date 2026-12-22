@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from app.config import CircuitBreakerConfig, GatewayConfig, RouteTarget
 from app.core.errors import GatewayError
+from app.services.adapters import supports_client_api
 
 
 @dataclass
@@ -35,7 +36,7 @@ class ModelRouter:
             route
             for route in route_config.routes
             if self.config.providers[route.provider].enabled
-            and route.api in (api, "both")
+            and supports_client_api(route.api, api)
             and self._is_available(route.provider)
         ]
         if not available:

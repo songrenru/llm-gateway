@@ -242,3 +242,177 @@ async def test_gateway_rate_limit_uses_openai_error_shape(tmp_path, auth_headers
         assert second.status_code == 429
         assert second.json()["error"]["type"] == "rate_limit_error"
         assert second.json()["error"]["code"] == "rate_limit_exceeded"
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_is_per_model(tmp_path, auth_headers):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl_rl",
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {},
+            },
+        )
+
+    config = make_config(
+        tmp_path / "gateway.db",
+        rate_limit={
+            "enabled": True,
+            "requests_per_minute": 100,
+            "burst": 100,
+            "per_model": {"smart": {"requests_per_minute": 1, "burst": 1}},
+        },
+        models={
+            "smart": {"routes": [{"provider": "primary", "model": "primary-model", "api": "chat"}]},
+            "other": {"routes": [{"provider": "primary", "model": "primary-model", "api": "chat"}]},
+        },
+    )
+    async with gateway_client(config, handler) as client:
+        payload = {"messages": [{"role": "user", "content": "hi"}]}
+        smart = {"model": "smart", **payload}
+        first = await client.post("/v1/chat/completions", headers=auth_headers, json=smart)
+        second = await client.post("/v1/chat/completions", headers=auth_headers, json=smart)
+        other = await client.post(
+            "/v1/chat/completions", headers=auth_headers, json={"model": "other", **payload}
+        )
+        assert first.status_code == 200
+        assert second.status_code == 429
+        assert second.json()["error"]["param"] == "model"
+        assert second.headers["retry-after"]
+        assert other.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_anthropic_route_translates_request_and_response(tmp_path, auth_headers):
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/messages"
+        captured["headers"] = request.headers
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "你好"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 7, "output_tokens": 3, "cache_read_input_tokens": 2},
+            },
+        )
+
+    config = make_config(
+        tmp_path / "gateway.db",
+        providers={
+            "primary": {"base_url": "https://primary.test", "api_key": "upstream-a"},
+            "claude": {"base_url": "https://claude.test", "api_key": "sk-ant"},
+        },
+        models={
+            "flash": {"routes": [{"provider": "claude", "model": "flash-model", "api": "anthropic"}]}
+        },
+        pricing={"flash-model": {"input_per_million": 1, "output_per_million": 2}},
+    )
+    async with gateway_client(config, handler) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            headers=auth_headers,
+            json={
+                "model": "flash",
+                "messages": [
+                    {"role": "system", "content": "Be terse."},
+                    {"role": "user", "content": "hi"},
+                ],
+                "max_completion_tokens": 128,
+            },
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["object"] == "chat.completion"
+        assert body["choices"][0]["message"]["content"] == "你好"
+        assert body["choices"][0]["finish_reason"] == "stop"
+        assert body["usage"]["prompt_tokens"] == 7
+        assert captured["headers"]["x-api-key"] == "sk-ant"
+        assert captured["headers"]["anthropic-version"]
+        upstream_body = captured["body"]
+        assert upstream_body["system"] == "Be terse."
+        assert upstream_body["max_tokens"] == 128
+        assert upstream_body["messages"] == [{"role": "user", "content": "hi"}]
+
+        usage = (await client.get("/admin/usage", headers=auth_headers)).json()["data"][0]
+        assert usage["upstream_model"] == "flash-model"
+        assert usage["input_tokens"] == 7
+        assert usage["output_tokens"] == 3
+        assert usage["cached_tokens"] == 2
+
+        responses_result = await client.post(
+            "/v1/responses",
+            headers=auth_headers,
+            json={"model": "flash", "input": "hi", "instructions": "Be terse."},
+        )
+        assert responses_result.status_code == 200
+        assert responses_result.json()["output_text"] == "你好"
+        assert captured["body"]["system"] == "Be terse."
+        assert captured["body"]["messages"] == [{"role": "user", "content": "hi"}]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_stream_is_translated_to_openai_chunks(tmp_path, auth_headers):
+    def handler(_: httpx.Request) -> httpx.Response:
+        sse = (
+            'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1",'
+            '"usage":{"input_tokens":5,"output_tokens":1}}}\n\n'
+            'event: content_block_delta\ndata: {"type":"content_block_delta",'
+            '"delta":{"type":"text_delta","text":"Hi"}}\n\n'
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},'
+            '"usage":{"output_tokens":2}}\n\n'
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        )
+        return httpx.Response(200, content=sse, headers={"content-type": "text/event-stream"})
+
+    config = make_config(
+        tmp_path / "gateway.db",
+        providers={
+            "primary": {"base_url": "https://primary.test", "api_key": "upstream-a"},
+            "claude": {"base_url": "https://claude.test", "api_key": "sk-ant"},
+        },
+        models={
+            "flash": {"routes": [{"provider": "claude", "model": "flash-model", "api": "anthropic"}]}
+        },
+    )
+    async with gateway_client(config, handler) as client:
+        async with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            headers=auth_headers,
+            json={
+                "model": "flash",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            },
+        ) as response:
+            raw = (await response.aread()).decode()
+        assert response.status_code == 200
+        events = [
+            json.loads(line[5:])
+            for line in raw.splitlines()
+            if line.startswith("data:") and line[5:].strip() not in ("", "[DONE]")
+        ]
+        assert any(
+            event.get("choices") and event["choices"][0]["delta"].get("content") == "Hi" for event in events
+        )
+        assert any(
+            event.get("choices") and event["choices"][0].get("finish_reason") == "stop"
+            for event in events
+        )
+        assert any(event.get("usage", {}).get("completion_tokens") == 2 for event in events)
+        assert "data: [DONE]" in raw
+
+        usage = (await client.get("/admin/usage", headers=auth_headers)).json()["data"][0]
+        assert usage["input_tokens"] == 5
+        assert usage["output_tokens"] == 2
+        assert usage["first_token_ms"] is not None
+

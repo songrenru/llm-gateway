@@ -16,6 +16,7 @@ class GatewayError(Exception):
         code: str | None = None,
         param: str | None = None,
         details: Any = None,
+        retry_after: int | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -24,6 +25,7 @@ class GatewayError(Exception):
         self.code = code
         self.param = param
         self.details = details
+        self.retry_after = retry_after
 
 
 class UpstreamError(GatewayError):
@@ -58,5 +60,7 @@ def error_payload(error: GatewayError) -> dict[str, Any]:
 
 
 async def gateway_error_handler(_: Request, error: GatewayError) -> JSONResponse:
-    headers = {"Retry-After": "1"} if error.status_code == 429 else None
+    headers = None
+    if error.status_code == 429:
+        headers = {"Retry-After": str(error.retry_after or 1)}
     return JSONResponse(error_payload(error), status_code=error.status_code, headers=headers)

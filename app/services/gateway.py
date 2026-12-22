@@ -15,16 +15,19 @@ from fastapi import Request
 from app.config import GatewayConfig, RouteTarget
 from app.core.errors import GatewayError, StructuredOutputError, UpstreamError, error_payload
 from app.schemas import PromptReference
+from app.services.adapters import (
+    AdapterContext,
+    ProviderAdapter,
+    adapter_for,
+    inject_prompt,
+    repair_body,
+    schema_from_client_body,
+)
 from app.services.prompts import PromptRepository
 from app.services.router import ModelRouter
-from app.services.structured import (
-    content_from_response,
-    repair_instruction,
-    schema_from_request,
-    validate_response,
-)
+from app.services.structured import repair_instruction, validate_response
 from app.services.upstream import UpstreamClient
-from app.services.usage import UsageEvent, UsageRepository, usage_from_payload
+from app.services.usage import UsageEvent, UsageRepository
 
 logger = logging.getLogger(__name__)
 
@@ -55,18 +58,20 @@ class GatewayService:
         if prompt_ref is None:
             return body, (None, None)
         prompt, rendered = await self.prompts.render(prompt_ref.id, prompt_ref.variables, prompt_ref.version)
-        if api == "chat":
-            message = {"role": prompt.role, "content": rendered}
-            messages = list(body.get("messages", []))
-            if prompt_ref.position == "append":
-                messages.append(message)
-            else:
-                messages.insert(0, message)
-            body["messages"] = messages
-        else:
-            existing = body.get("instructions")
-            body["instructions"] = f"{rendered}\n\n{existing}" if existing else rendered
-        return body, (prompt.id, prompt.version)
+        return (
+            inject_prompt(api, body, prompt.role, rendered, prompt_ref.position),
+            (prompt.id, prompt.version),
+        )
+
+    def _context(
+        self, api: str, requested_model: str, target: RouteTarget, request_id: str
+    ) -> AdapterContext:
+        return AdapterContext(
+            client_api=api,
+            requested_model=requested_model,
+            upstream_model=target.model,
+            request_id=request_id,
+        )
 
     async def call_json(
         self,
@@ -86,7 +91,7 @@ class GatewayService:
             prompt_id=prompt_meta[0],
             prompt_version=prompt_meta[1],
         )
-        schema = schema_from_request(api, body)
+        schema = schema_from_client_body(api, body)
         working_body = dict(body)
         last_error: GatewayError | None = None
         structured_attempt = 0
@@ -94,20 +99,20 @@ class GatewayService:
             while True:
                 result: dict[str, Any] | None = None
                 selected: RouteTarget | None = None
-                candidates = self.router.candidates(requested_model, api)
-                for route_index, target in enumerate(candidates):
+                adapter: ProviderAdapter | None = None
+                ctx: AdapterContext | None = None
+                for route_index, target in enumerate(self.router.candidates(requested_model, api)):
                     selected = target
-                    upstream_body = {**working_body, "model": target.model, "stream": False}
+                    adapter = adapter_for(target.api, api)
+                    ctx = self._context(api, requested_model, target, request_id)
+                    upstream_body = adapter.build_body(ctx, working_body, False)
                     for attempt in range(self.config.retry.max_attempts_per_route):
                         try:
                             result = await self.upstream.request_json(
-                                target.provider,
-                                "/v1/chat/completions" if api == "chat" else "/v1/responses",
-                                upstream_body,
-                                request_id,
+                                adapter, ctx, target.provider, upstream_body
                             )
                             self.router.record_success(target.provider)
-                            input_tokens, output_tokens, cached_tokens = usage_from_payload(result)
+                            input_tokens, output_tokens, cached_tokens = adapter.usage_from_payload(result)
                             event.input_tokens += input_tokens
                             event.output_tokens += output_tokens
                             event.cached_tokens += cached_tokens
@@ -122,23 +127,26 @@ class GatewayService:
                     if result is not None:
                         event.fallbacks = route_index
                         break
-                if result is None or selected is None:
+                if result is None or selected is None or adapter is None or ctx is None:
                     raise last_error or GatewayError("All upstream routes failed", status_code=502)
 
                 event.provider = selected.provider
                 event.upstream_model = selected.model
                 if schema is None:
-                    return result, request_id
+                    return adapter.to_client_response(ctx, result), request_id
                 try:
-                    validate_response(api, result, schema)
-                    return result, request_id
+                    validate_response(adapter, result, schema)
+                    return adapter.to_client_response(ctx, result), request_id
                 except StructuredOutputError as exc:
                     if structured_attempt >= self.config.structured_output_retries:
                         raise
                     structured_attempt += 1
                     event.retries += 1
-                    working_body = self._body_with_repair(
-                        api, working_body, result, repair_instruction(exc, schema)
+                    working_body = repair_body(
+                        api,
+                        working_body,
+                        adapter.extract_text(result) or "",
+                        repair_instruction(exc, schema),
                     )
         except GatewayError as exc:
             event.status = "error"
@@ -164,6 +172,7 @@ class GatewayService:
     ) -> tuple[AsyncIterator[bytes], str]:
         request_id = f"req_{uuid.uuid4().hex}"
         requested_model = str(body["model"])
+        include_usage = api == "responses" or bool((body.get("stream_options") or {}).get("include_usage"))
         event = UsageEvent(
             request_id=request_id,
             api_key_hash=identity,
@@ -184,34 +193,43 @@ class GatewayService:
             try:
                 candidates = self.router.candidates(requested_model, api)
                 for route_index, target in enumerate(candidates):
-                    upstream_body = {**body, "model": target.model, "stream": True}
+                    adapter = adapter_for(target.api, api)
+                    ctx = self._context(api, requested_model, target, request_id)
+                    upstream_body = adapter.build_body(ctx, body, True)
                     for attempt in range(self.config.retry.max_attempts_per_route):
                         opened = None
+                        parser = adapter.make_stream_parser(ctx, include_usage)
                         try:
                             opened = await self.upstream.open_stream(
-                                target.provider,
-                                "/v1/chat/completions" if api == "chat" else "/v1/responses",
-                                upstream_body,
-                                request_id,
+                                adapter, ctx, target.provider, upstream_body
                             )
                             event.provider = target.provider
                             event.upstream_model = target.model
                             event.fallbacks = route_index
-                            parse_buffer = ""
                             async for chunk in opened.response.aiter_bytes():
                                 if await client_request.is_disconnected():
                                     event.status = "cancelled"
                                     event.status_code = 499
                                     return
-                                if chunk and not emitted:
-                                    emitted = True
-                                    event.first_token_ms = round((time.perf_counter() - started) * 1000, 3)
-                                parse_buffer += chunk.decode("utf-8", errors="ignore")
-                                parse_buffer, delta = self._collect_stream_data(parse_buffer, event)
-                                if self.config.stream_checkpoint.enabled and delta:
-                                    checkpoint_content = (checkpoint_content + delta)[
-                                        -self.config.stream_checkpoint.max_chars :
-                                    ]
+                                for piece in parser.feed(chunk):
+                                    if piece.usage is not None:
+                                        (
+                                            event.input_tokens,
+                                            event.output_tokens,
+                                            event.cached_tokens,
+                                        ) = piece.usage
+                                    if piece.text:
+                                        checkpoint_content = (checkpoint_content + piece.text)[
+                                            -self.config.stream_checkpoint.max_chars :
+                                        ]
+                                    if piece.output:
+                                        if not emitted:
+                                            emitted = True
+                                            event.first_token_ms = round(
+                                                (time.perf_counter() - started) * 1000, 3
+                                            )
+                                        yield piece.output
+                                if self.config.stream_checkpoint.enabled and checkpoint_content:
                                     now = time.perf_counter()
                                     if (
                                         now - last_checkpoint_flush
@@ -225,7 +243,6 @@ class GatewayService:
                                             checkpoint_content,
                                         )
                                         last_checkpoint_flush = now
-                                yield chunk
                             self.router.record_success(target.provider)
                             completed = True
                             return
@@ -319,61 +336,6 @@ class GatewayService:
             await self.usage.save_checkpoint(request_id, api, model, status, content)
         except Exception:
             logger.exception("Failed to persist stream checkpoint %s", request_id)
-
-    @staticmethod
-    def _body_with_repair(
-        api: str, body: dict[str, Any], response: dict[str, Any], instruction: str
-    ) -> dict[str, Any]:
-        repaired = dict(body)
-        previous = content_from_response(api, response)
-        if api == "chat":
-            repaired["messages"] = [
-                *body.get("messages", []),
-                {"role": "assistant", "content": previous},
-                {"role": "user", "content": instruction},
-            ]
-        else:
-            original = body.get("input", "")
-            items = list(original) if isinstance(original, list) else [{"role": "user", "content": original}]
-            repaired["input"] = [
-                *items,
-                {"role": "assistant", "content": previous},
-                {"role": "user", "content": instruction},
-            ]
-        return repaired
-
-    @staticmethod
-    def _collect_stream_data(buffer: str, event: UsageEvent) -> tuple[str, str]:
-        buffer = buffer.replace("\r\n", "\n")
-        text_parts: list[str] = []
-        while "\n\n" in buffer:
-            raw_event, buffer = buffer.split("\n\n", 1)
-            for line in raw_event.splitlines():
-                if not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if not data or data == "[DONE]":
-                    continue
-                try:
-                    payload = json.loads(data)
-                except json.JSONDecodeError:
-                    continue
-                usage_payload = payload.get("response", payload)
-                input_tokens, output_tokens, cached_tokens = usage_from_payload(usage_payload)
-                if input_tokens or output_tokens:
-                    event.input_tokens = input_tokens
-                    event.output_tokens = output_tokens
-                    event.cached_tokens = cached_tokens
-                choices = payload.get("choices") or []
-                if choices:
-                    content = (choices[0].get("delta") or {}).get("content")
-                    if isinstance(content, str):
-                        text_parts.append(content)
-                if payload.get("type") == "response.output_text.delta":
-                    delta = payload.get("delta")
-                    if isinstance(delta, str):
-                        text_parts.append(delta)
-        return buffer[-65536:], "".join(text_parts)
 
     @staticmethod
     def _sse_error(error: GatewayError) -> bytes:
